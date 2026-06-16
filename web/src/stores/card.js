@@ -182,19 +182,24 @@ export const useCardStore = defineStore('card', () => {
 
   async function importFromFile() {
     const appStore = useAppStore();
-    try {
+    return await new Promise(resolve => {
       const input = document.createElement('input');
       input.type = 'file';
       input.accept = '.png,.json';
+      input.oncancel = () => resolve('cancel');
       input.onchange = async (e) => {
         const file = e.target.files[0];
-        if (!file) return;
+        if (!file) {
+          resolve('cancel');
+          return;
+        }
         try {
           if (file.name.endsWith('.json')) {
             const text = await file.text();
             const json = JSON.parse(text);
             loadFromJson(json, file.name.replace('.json', ''));
             appStore.toastSuccess('JSON 导入成功');
+            resolve('card');
           } else if (file.name.endsWith('.png')) {
             const buffer = await file.arrayBuffer();
             const { cardData: data, imageBase64 } = await readPngCardData(buffer);
@@ -204,6 +209,7 @@ export const useCardStore = defineStore('card', () => {
               coverImageBase64.value = imageBase64 || '';
               isDirty.value = true;
               appStore.toastSuccess('已设置封面图（PNG 不含角色卡数据）');
+              resolve('cover');
               return;
             }
 
@@ -212,11 +218,13 @@ export const useCardStore = defineStore('card', () => {
               loadFromJson(data, file.name.replace('.png', ''));
               coverImageBase64.value = imageBase64 || '';
               appStore.toastSuccess('PNG 导入成功');
+              resolve('card');
             };
             const applyCoverOnly = () => {
               coverImageBase64.value = imageBase64 || '';
               isDirty.value = true;
               appStore.toastSuccess('已设置封面图（角色卡数据已忽略）');
+              resolve('cover');
             };
 
             if (isDirty.value) {
@@ -231,6 +239,7 @@ export const useCardStore = defineStore('card', () => {
                 (choice) => {
                   if (choice === 'overwrite') applyOverwrite();
                   else if (choice === 'cover') applyCoverOnly();
+                  else resolve('cancel');
                 }
               );
               return;
@@ -238,15 +247,16 @@ export const useCardStore = defineStore('card', () => {
 
             // 空白卡或未改动 → 直接覆盖
             applyOverwrite();
+          } else {
+            resolve('cancel');
           }
         } catch (err) {
           appStore.toastError('导入失败: ' + err.message);
+          resolve('error');
         }
       };
       input.click();
-    } catch (err) {
-      useAppStore().toastError('导入失败: ' + err.message);
-    }
+    });
   }
 
   async function exportPng() {
@@ -422,6 +432,7 @@ export const useCardStore = defineStore('card', () => {
     const entries = worldEntries.value;
     const enabledEntries = entries.filter(e => e.enabled).length;
     const constantEntries = entries.filter(e => e.constant && e.enabled);
+    const totalContentLength = entries.reduce((sum, e) => sum + (e.content?.length || 0), 0);
     return {
       totalEntries: entries.length,
       enabledEntries,
@@ -430,6 +441,7 @@ export const useCardStore = defineStore('card', () => {
       regexCount: regexScripts.value.length,
       scriptCount: tavernScripts.value.length,
       alternateGreetings: card.value.data.alternate_greetings?.length || 0,
+      estimatedTokens: Math.round(totalContentLength * 1.3),
     };
   });
 

@@ -132,7 +132,6 @@ import AssetImportModal from '../components/AssetImportModal.vue';
 const router = useRouter();
 const cardStore = useCardStore();
 const appStore = useAppStore();
-const api = window.cardForgeAPI;
 const showAssetImport = ref(false);
 
 function handleNew() {
@@ -142,56 +141,13 @@ function handleNew() {
 }
 
 async function handleImport() {
-  const filePath = await api.openFile();
-  if (!filePath) return;
-
-  try {
-    if (filePath.endsWith('.json')) {
-      const result = await api.readTextFile(filePath);
-      if (!result.success) throw new Error(result.error);
-      const json = JSON.parse(result.data);
-      cardStore.loadFromJson(json);
-      cardStore.filePath = filePath;
-    } else if (filePath.endsWith('.png')) {
-      const result = await api.extractCharaData(filePath);
-      if (!result.success) throw new Error(result.error);
-      cardStore.loadFromJson(result.data);
-      cardStore.filePath = filePath;
-      cardStore.coverImagePath = filePath;
-    } else {
-      throw new Error('不支持的文件格式');
-    }
-    appStore.toastSuccess(`已导入: ${cardStore.cardName}`);
-    router.push('/editor');
-  } catch (e) {
-    appStore.toastError(`导入失败: ${e.message}`);
-  }
+  const result = await cardStore.importFromFile();
+  if (result === 'card') router.push('/editor');
 }
 
 async function handleExport() {
   try {
-    const json = cardStore.exportJson();
-    const defaultName = (cardStore.cardData.name || 'character') + '.json';
-    const savePath = await api.saveFile({ defaultPath: defaultName });
-    if (!savePath) return;
-
-    if (savePath.endsWith('.json')) {
-      await api.writeFile(savePath, JSON.stringify(json, null, 2));
-      appStore.toastSuccess('JSON 导出成功');
-    } else if (savePath.endsWith('.png')) {
-      if (!cardStore.coverImagePath) {
-        // Ask user to select a cover image
-        const imgPath = await api.openImage();
-        if (!imgPath) {
-          appStore.toastWarning('需要选择一张封面图片才能导出 PNG');
-          return;
-        }
-        cardStore.coverImagePath = imgPath;
-      }
-      const result = await api.embedCharaData(cardStore.coverImagePath, json, savePath);
-      if (!result.success) throw new Error(result.error);
-      appStore.toastSuccess('PNG 角色卡导出成功');
-    }
+    cardStore.exportJson();
   } catch (e) {
     appStore.toastError(`导出失败: ${e.message}`);
   }

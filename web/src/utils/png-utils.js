@@ -21,7 +21,7 @@ export async function readPngCardData(arrayBuffer) {
       const sepIdx = chunk.data.indexOf(0);
       if (sepIdx === -1) continue;
       const keyword = uint8ArrayToString(chunk.data.slice(0, sepIdx));
-      if (keyword === 'chara') {
+      if (keyword === 'ccv3' || keyword === 'chara') {
         const value = uint8ArrayToString(chunk.data.slice(sepIdx + 1));
         try {
           // base64 解码后用 TextDecoder 处理 UTF-8（支持中文）
@@ -61,7 +61,7 @@ export async function writePngCardData(imageBase64, cardJson) {
     const sepIdx = c.data.indexOf(0);
     if (sepIdx === -1) return true;
     const keyword = uint8ArrayToString(c.data.slice(0, sepIdx));
-    return keyword !== 'chara';
+    return keyword !== 'chara' && keyword !== 'ccv3';
   });
 
   // 创建新的 chara tEXt chunk

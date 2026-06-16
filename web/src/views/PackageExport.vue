@@ -29,8 +29,8 @@
             <div class="hint mt-md">支持 PNG / JPG / WEBP</div>
           </div>
         </div>
-        <div class="hint mt-md" v-if="store.coverImagePath">
-          当前图片：{{ store.coverImagePath }}
+        <div class="hint mt-md" v-if="store.coverImageBase64">
+          已选择封面图片
         </div>
       </div>
     </div>
@@ -83,20 +83,6 @@
       </div>
     </div>
 
-    <!-- 覆盖原文件保存（仅当从外部 PNG 导入时显示） -->
-    <div v-if="canQuickSave" class="card mb-md quick-save-card">
-      <div class="card__header"><h3>快速保存</h3></div>
-      <div class="card__body">
-        <p class="hint mb-md">
-          检测到这张卡是从外部导入的 PNG 文件。修改完后可以直接覆盖原文件，无需重新选择保存位置。<br>
-          原文件路径：<code style="font-size:11px">{{ store.filePath }}</code>
-        </p>
-        <button class="btn btn--primary" style="width:100%" @click="quickSaveOriginal">
-          覆盖原文件保存
-        </button>
-      </div>
-    </div>
-
     <!-- 导出按钮 -->
     <div class="card">
       <div class="card__header"><h3>导出（另存为）</h3></div>
@@ -106,7 +92,7 @@
             <div style="font-size:32px;margin-bottom:8px"></div>
             <strong>导出为 PNG 角色卡</strong>
             <p class="hint">将角色数据嵌入封面图片中，标准的角色卡分享格式</p>
-            <span class="badge badge--warning mt-md" v-if="!store.coverImagePath">需要先上传封面</span>
+            <span class="badge badge--warning mt-md" v-if="!store.coverImageBase64">需要先上传封面</span>
           </div>
           <div class="export-option" @click="exportJson">
             <div style="font-size:32px;margin-bottom:8px"></div>
@@ -126,29 +112,8 @@ import { useAppStore } from '../stores/app.js';
 
 const store = useCardStore();
 const appStore = useAppStore();
-const api = window.cardForgeAPI;
 
 const s = computed(() => store.stats);
-
-// 是否可以快速保存（从外部 PNG 导入的卡）
-const canQuickSave = computed(() => {
-  return store.filePath &&
-         store.filePath.toLowerCase().endsWith('.png') &&
-         store.coverImagePath;
-});
-
-async function quickSaveOriginal() {
-  if (!store.filePath) { appStore.toastError('未检测到原文件路径'); return; }
-  try {
-    const json = store.exportJson();
-    const result = await api.embedCharaData(store.coverImagePath, json, store.filePath);
-    if (!result.success) throw new Error(result.error);
-    store.isDirty = false;
-    appStore.toastSuccess('已保存到原文件：' + store.filePath);
-  } catch (e) {
-    appStore.toastError('保存失败：' + e.message);
-  }
-}
 
 const healthIssues = computed(() => {
   const issues = [];
@@ -169,69 +134,47 @@ const healthIssues = computed(() => {
 const coverPreview = ref(null);
 
 onMounted(async () => {
-  if (store.coverImagePath) {
-    await loadCoverPreview(store.coverImagePath);
+  if (store.coverImageBase64) {
+    coverPreview.value = store.coverImageBase64;
   }
 });
 
-async function loadCoverPreview(path) {
-  try {
-    const result = await api.readFile(path);
-    if (result.success) {
-      const ext = path.split('.').pop().toLowerCase();
-      const mime = ext === 'png' ? 'image/png' : ext === 'webp' ? 'image/webp' : 'image/jpeg';
-      coverPreview.value = `data:${mime};base64,${result.data}`;
-    }
-  } catch (e) {}
-}
-
 async function selectCover() {
-  const path = await api.openImage();
-  if (path) {
-    store.coverImagePath = path;
-    await loadCoverPreview(path);
-    appStore.toastSuccess('封面图片已设置');
-  }
+  return await new Promise(resolve => {
+    const input = document.createElement('input');
+    input.type = 'file';
+    input.accept = 'image/png,image/jpeg,image/webp';
+    input.onchange = event => {
+      const file = event.target.files?.[0];
+      if (!file) {
+        resolve(false);
+        return;
+      }
+      const reader = new FileReader();
+      reader.onload = () => {
+        const dataUrl = String(reader.result || '');
+        store.coverImageBase64 = dataUrl;
+        coverPreview.value = dataUrl;
+        store.markDirty();
+        appStore.toastSuccess('封面图片已设置');
+        resolve(true);
+      };
+      reader.readAsDataURL(file);
+    };
+    input.click();
+  });
 }
 
 async function exportPng() {
-  if (!store.coverImagePath) {
+  if (!store.coverImageBase64) {
     await selectCover();
-    if (!store.coverImagePath) return;
+    if (!store.coverImageBase64) return;
   }
-
-  const name = store.cardData.name || 'character';
-  const savePath = await api.saveFile({
-    defaultPath: name + '.png',
-    filters: [{ name: 'PNG 角色卡', extensions: ['png'] }]
-  });
-  if (!savePath) return;
-
-  try {
-    const json = store.exportJson();
-    const result = await api.embedCharaData(store.coverImagePath, json, savePath);
-    if (!result.success) throw new Error(result.error);
-    appStore.toastSuccess('PNG 角色卡导出成功！');
-  } catch (e) {
-    appStore.toastError(`导出失败: ${e.message}`);
-  }
+  await store.exportPng();
 }
 
 async function exportJson() {
-  const name = store.cardData.name || 'character';
-  const savePath = await api.saveFile({
-    defaultPath: name + '.json',
-    filters: [{ name: 'JSON 文件', extensions: ['json'] }]
-  });
-  if (!savePath) return;
-
-  try {
-    const json = store.exportJson();
-    await api.writeFile(savePath, JSON.stringify(json, null, 2));
-    appStore.toastSuccess('JSON 导出成功！');
-  } catch (e) {
-    appStore.toastError(`导出失败: ${e.message}`);
-  }
+  store.exportJson();
 }
 </script>
 

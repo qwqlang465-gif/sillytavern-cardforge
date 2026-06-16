@@ -37,15 +37,15 @@
     </div>
 
     <div v-for="provider in apiStore.providers" :key="provider.id" class="card mb-md"
-      :class="{ 'provider-active': apiStore.activeProviderId === provider.id }">
+      :class="{ 'provider-active': currentProvider?.id === provider.id }">
       <div class="card__header">
         <div class="flex-row">
-          <label class="active-radio" :class="{ checked: apiStore.activeProviderId === provider.id }">
+          <label class="active-radio" :class="{ checked: currentProvider?.id === provider.id }">
             <input type="radio" name="active-provider"
-              :checked="apiStore.activeProviderId === provider.id"
-              :disabled="!provider.apiKey"
+              :checked="currentProvider?.id === provider.id"
+              :disabled="!apiStore.isProviderReady(provider)"
               @change="apiStore.setActiveProvider(provider.id)">
-            <span>{{ apiStore.activeProviderId === provider.id ? '当前使用' : '设为当前' }}</span>
+            <span>{{ currentProvider?.id === provider.id ? '当前使用' : '设为当前' }}</span>
           </label>
           <h3>{{ provider.name }}</h3>
           <span v-if="provider.apiKey" class="badge badge--success">已配置</span>
@@ -162,9 +162,7 @@ async function loadModels(provider) {
 }
 
 const currentProvider = computed(() => {
-  const id = apiStore.activeProviderId;
-  if (id) return apiStore.providers.find(p => p.id === id);
-  return null;
+  return apiStore.activeProvider || null;
 });
 
 // 监听 providers/activeProviderId 变化，更新"已自动保存"提示
@@ -179,17 +177,14 @@ watch(
 );
 
 async function testConnection(provider) {
-  if (!provider.apiKey) {
-    appStore.toastWarning('请先填写 API Key');
+  if (!provider.apiKey || !provider.baseUrl || !provider.model) {
+    appStore.toastWarning('请先填写 API Key、Base URL 和模型');
     return;
   }
   try {
-    const origActive = apiStore.activeProviderId;
-    apiStore.setActiveProvider(provider.id);
-    const result = await apiStore.chat([
+    const result = await apiStore.chatWithProvider(provider, [
       { role: 'user', content: '请回复"连接成功"四个字' }
     ], { maxTokens: 20 });
-    apiStore.setActiveProvider(origActive);
     appStore.toastSuccess(`${provider.name} 连接成功: ${result.slice(0, 30)}`);
   } catch (e) {
     appStore.toastError(`连接失败: ${e.message}`);

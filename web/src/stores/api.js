@@ -44,14 +44,23 @@ export const useApiStore = defineStore('api', () => {
     }
   }
 
+  function isProviderReady(provider) {
+    return !!(
+      provider
+      && provider.enabled
+      && String(provider.apiKey || '').trim()
+      && String(provider.model || '').trim()
+      && String(provider.baseUrl || '').trim()
+    );
+  }
+
   const activeProvider = computed(() => {
     if (activeProviderId.value) {
       const p = providers.value.find(p => p.id === activeProviderId.value);
-      // 主动选的就用，即使没启用也用（用户意图优先）
-      if (p && p.apiKey) return p;
+      if (isProviderReady(p)) return p;
     }
     // fallback：第一个启用且有 key 的
-    return providers.value.find(p => p.enabled && p.apiKey);
+    return providers.value.find(isProviderReady);
   });
 
   const isConfigured = computed(() => {
@@ -61,17 +70,14 @@ export const useApiStore = defineStore('api', () => {
   // AI API call
   async function chat(messages, options = {}) {
     const provider = activeProvider.value;
-    if (!provider || !provider.apiKey) {
-      throw new Error('请先在 API 设置中配置至少一个 AI 服务商的 API Key');
+    if (!provider) {
+      throw new Error('请先在 API 设置中启用并完整配置至少一个 AI 服务商（API Key、Base URL、模型）');
     }
     return _callProvider(provider, messages, options);
   }
 
   // 用指定 provider 直接调用，不污染 store（用于 AI 娘自带 API 配置等场景）
   async function chatWithProvider(provider, messages, options = {}) {
-    if (!provider || !provider.apiKey) {
-      throw new Error('provider 缺少 apiKey');
-    }
     return _callProvider(provider, messages, options);
   }
 
@@ -98,6 +104,7 @@ export const useApiStore = defineStore('api', () => {
   }
 
   async function _callProvider(provider, messages, options) {
+    validateProvider(provider);
     const temperature = options.temperature ?? provider.temperature ?? 0.8;
     const modelMax = getModelMaxTokens(provider.model);
     const maxTokens = Math.min(options.maxTokens ?? modelMax, modelMax);
@@ -120,7 +127,7 @@ export const useApiStore = defineStore('api', () => {
   }
 
   async function callOpenAI(provider, messages, temperature, maxTokens) {
-    const baseUrl = (provider.baseUrl || '').replace(/\/+$/, '');
+    const baseUrl = normalizeApiBaseUrl(provider);
     const response = await fetch(`${baseUrl}/chat/completions`, {
       method: 'POST',
       headers: {
@@ -161,7 +168,7 @@ export const useApiStore = defineStore('api', () => {
     };
     if (systemMsg) body.system = systemMsg.content;
 
-    const baseUrl = (provider.baseUrl || '').replace(/\/+$/, '');
+    const baseUrl = normalizeApiBaseUrl(provider);
     const response = await fetch(`${baseUrl}/v1/messages`, {
       method: 'POST',
       headers: {
@@ -213,9 +220,10 @@ export const useApiStore = defineStore('api', () => {
       body.systemInstruction = { parts: [{ text: systemInstruction }] };
     }
 
-    const baseUrl = (provider.baseUrl || '').replace(/\/+$/, '');
+    const baseUrl = normalizeApiBaseUrl(provider);
+    const model = normalizeGeminiModelName(provider.model);
     // 用 header 传 API Key（避免出现在 URL 里被日志/历史记录捕获）
-    const url = `${baseUrl}/v1beta/models/${provider.model}:generateContent`;
+    const url = `${baseUrl}/v1beta/models/${model}:generateContent`;
     const response = await fetch(url, {
       method: 'POST',
       headers: {
@@ -239,7 +247,7 @@ export const useApiStore = defineStore('api', () => {
   }
 
   async function streamOpenAI(provider, messages, temperature, maxTokens, onChunk) {
-    const baseUrl = (provider.baseUrl || '').replace(/\/+$/, '');
+    const baseUrl = normalizeApiBaseUrl(provider);
     const response = await fetch(`${baseUrl}/chat/completions`, {
       method: 'POST',
       headers: { 'Content-Type': 'application/json', 'Authorization': `Bearer ${provider.apiKey}` },
@@ -269,7 +277,7 @@ export const useApiStore = defineStore('api', () => {
     const userMessages = messages.filter(m => m.role !== 'system');
     const body = { model: provider.model, max_tokens: maxTokens, temperature, stream: true, messages: userMessages.map(m => ({ role: m.role, content: m.content })) };
     if (systemMsg) body.system = systemMsg.content;
-    const baseUrl = (provider.baseUrl || '').replace(/\/+$/, '');
+    const baseUrl = normalizeApiBaseUrl(provider);
     const response = await fetch(`${baseUrl}/v1/messages`, {
       method: 'POST',
       headers: { 'Content-Type': 'application/json', 'x-api-key': provider.apiKey, 'anthropic-version': '2023-06-01', 'anthropic-dangerous-direct-browser-access': 'true' },
@@ -301,8 +309,9 @@ export const useApiStore = defineStore('api', () => {
     }
     const body = { contents, generationConfig: { temperature, maxOutputTokens: maxTokens } };
     if (systemInstruction) body.systemInstruction = { parts: [{ text: systemInstruction }] };
-    const baseUrl = (provider.baseUrl || '').replace(/\/+$/, '');
-    const response = await fetch(`${baseUrl}/v1beta/models/${provider.model}:streamGenerateContent`, {
+    const baseUrl = normalizeApiBaseUrl(provider);
+    const model = normalizeGeminiModelName(provider.model);
+    const response = await fetch(`${baseUrl}/v1beta/models/${model}:streamGenerateContent`, {
       method: 'POST',
       headers: { 'Content-Type': 'application/json', 'x-goog-api-key': provider.apiKey },
       body: JSON.stringify(body)
@@ -367,7 +376,14 @@ export const useApiStore = defineStore('api', () => {
 
   // 设置当前激活服务商
   function setActiveProvider(id) {
+    if (!id) {
+      activeProviderId.value = null;
+      return true;
+    }
+    const provider = providers.value.find(p => p.id === id);
+    if (!isProviderReady(provider)) return false;
     activeProviderId.value = id;
+    return true;
   }
 
   function addProvider() {
@@ -393,8 +409,8 @@ export const useApiStore = defineStore('api', () => {
   }
 
   async function fetchModels(provider) {
-    if (!provider || !provider.apiKey) return [];
-    const baseUrl = (provider.baseUrl || '').replace(/\/+$/, '');
+    if (!provider || !provider.apiKey || !provider.baseUrl) return [];
+    const baseUrl = normalizeApiBaseUrl(provider);
     try {
       if (provider.type === 'openai') {
         const resp = await fetch(`${baseUrl}/models`, {
@@ -423,6 +439,37 @@ export const useApiStore = defineStore('api', () => {
   return {
     providers, activeProviderId, activeProvider, isConfigured,
     chat, chatWithProvider, getModelMaxTokens, fetchModels, loadFromDisk, saveToDisk, addProvider, removeProvider, initDefaults,
-    setActiveProvider
+    setActiveProvider, isProviderReady
   };
 });
+
+function validateProvider(provider) {
+  if (!String(provider?.apiKey || '').trim()) throw new Error('API Key 为空');
+  if (!String(provider?.baseUrl || '').trim()) throw new Error('Base URL 为空');
+  if (!String(provider?.model || '').trim()) throw new Error('模型名称为空');
+}
+
+function normalizeApiBaseUrl(provider) {
+  let baseUrl = String(provider?.baseUrl || '').trim().replace(/[?#].*$/, '').replace(/\/+$/, '');
+  const type = provider?.type;
+  if (type === 'openai') {
+    baseUrl = baseUrl
+      .replace(/\/chat\/completions$/i, '')
+      .replace(/\/models$/i, '');
+  } else if (type === 'claude') {
+    baseUrl = baseUrl
+      .replace(/\/v1\/messages$/i, '')
+      .replace(/\/v1\/models$/i, '')
+      .replace(/\/v1$/i, '');
+  } else if (type === 'gemini') {
+    baseUrl = baseUrl
+      .replace(/\/v1beta\/models\/[^/]+:(?:streamGenerateContent|generateContent)$/i, '')
+      .replace(/\/v1beta\/models$/i, '')
+      .replace(/\/v1beta$/i, '');
+  }
+  return baseUrl;
+}
+
+function normalizeGeminiModelName(model) {
+  return String(model || '').trim().replace(/^models\//i, '');
+}

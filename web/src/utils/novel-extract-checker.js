@@ -1,10 +1,5 @@
 /**
- * 小说转世界书 —— 提取结果质量检查
- * - scanBaguaInExtraction：八股化扫描（复用 npc-checker 的 scanBagua）
- * - checkChapterReferences：章节号锚定缺失检测
- * - checkAbstractRelationLabels：关系抽象标签检测
- * - aiSelfCheck：AI 自检（生成完一类后调一次）
- * - mergeR1R2：R1+R2 双跑合并
+ * 小说抽取结果质量检查、AI 自检与跨切片合并。
  */
 
 import { scanBagua } from './npc-checker.js';
@@ -12,142 +7,133 @@ import { SELF_CHECK_PROMPT, JSON_QUOTE_RULE } from './novel-extract-rules.js';
 import { normalizeExtractionArray } from './novel-extract-format.js';
 import { parseAiJsonArray } from './json-repair.js';
 
-// ====================================================================
-// 收集所有字符串字段（按 type 不同字段不同）
-// ====================================================================
+const TYPE_LABELS = {
+  character: '角色',
+  eventline: '事件线',
+  timeline: '时间线',
+  setting: '设定',
+  item_trajectory: '物品轨迹'
+};
 
-function collectTextFromArray(arr, type) {
+const TYPE_RESULT_KEY = {
+  character: 'characters',
+  eventline: 'eventlines',
+  timeline: 'timeline',
+  setting: 'settings',
+  item_trajectory: 'item_trajectories'
+};
+
+export function scanBaguaInExtraction(arr, type) {
+  const issues = [];
+  for (const text of collectText(arr, type)) {
+    issues.push(...scanBagua(text));
+  }
+  const byType = {};
+  for (const issue of issues) byType[issue.type] = (byType[issue.type] || 0) + 1;
+  return { total: issues.length, byType, items: issues.slice(0, 30) };
+}
+
+function collectText(arr, type) {
   if (!Array.isArray(arr)) return [];
   const texts = [];
+  const push = value => {
+    if (typeof value === 'string' && value.trim()) texts.push(value);
+  };
 
   for (const item of arr) {
     if (!item || typeof item !== 'object') continue;
 
     if (type === 'character') {
-      if (item.appearance) texts.push(item.appearance);
+      push(item.appearance);
       const tracks = item.tracks || {};
-      for (const trackArr of Object.values(tracks)) {
-        if (!Array.isArray(trackArr)) continue;
-        for (const t of trackArr) {
-          if (t.evidence) texts.push(t.evidence);
-          if (t.summary) texts.push(t.summary);
-          if (t.boundary) texts.push(t.boundary);
-          if (t.decisions) texts.push(t.decisions);
-          if (Array.isArray(t.behaviors)) {
-            for (const b of t.behaviors) {
-              if (b.behavior) texts.push(b.behavior);
-              if (b.context) texts.push(b.context);
-            }
-          }
-          if (Array.isArray(t.dialogues)) texts.push(...t.dialogues.filter(d => typeof d === 'string'));
-        }
+      for (const value of Object.values(tracks)) {
+        if (!Array.isArray(value)) continue;
+        for (const node of value) collectDeepStrings(node, push);
       }
-    } else if (type === 'eventline') {
-      if (item.cause?.summary) texts.push(item.cause.summary);
-      if (item.cause?.dialogue) texts.push(item.cause.dialogue);
-      for (const p of item.passages || []) {
-        if (p.node) texts.push(p.node);
-        if (p.dialogue) texts.push(p.dialogue);
-      }
-      if (item.result?.summary) texts.push(item.result.summary);
-      if (item.result?.dialogue) texts.push(item.result.dialogue);
-      if (item.follow_up) texts.push(item.follow_up);
-    } else if (type === 'timeline') {
-      if (item.summary) texts.push(item.summary);
-      if (item.protagonist_status) texts.push(item.protagonist_status);
-    } else if (type === 'setting') {
-      if (item.effect) texts.push(item.effect);
-      if (item.description) texts.push(item.description);
-    } else if (type === 'item_trajectory') {
-      for (const e of item.events || []) {
-        if (e.source) texts.push(e.source);
-        if (e.destination) texts.push(e.destination);
-        if (e.evidence) texts.push(e.evidence);
-      }
+    } else {
+      collectDeepStrings(item, push);
     }
   }
   return texts;
 }
 
-// ====================================================================
-// 八股化扫描
-// ====================================================================
-
-export function scanBaguaInExtraction(arr, type) {
-  const texts = collectTextFromArray(arr, type);
-  const allIssues = [];
-  for (const text of texts) {
-    const issues = scanBagua(text);
-    allIssues.push(...issues);
+function collectDeepStrings(value, push) {
+  if (typeof value === 'string') {
+    push(value);
+    return;
   }
-  const byType = {};
-  for (const i of allIssues) {
-    byType[i.type] = (byType[i.type] || 0) + 1;
+  if (Array.isArray(value)) {
+    for (const item of value) collectDeepStrings(item, push);
+    return;
   }
-  return { total: allIssues.length, byType, items: allIssues.slice(0, 30) };
+  if (value && typeof value === 'object') {
+    for (const child of Object.values(value)) collectDeepStrings(child, push);
+  }
 }
-
-// ====================================================================
-// 章节号锚定缺失检测
-// ====================================================================
 
 export function checkChapterReferences(arr, type) {
   if (!Array.isArray(arr)) return [];
   const issues = [];
 
-  for (let i = 0; i < arr.length; i++) {
-    const item = arr[i];
-    const itemName = item?.name || item?.stage_name || item?.item_name || `#${i}`;
+  const missing = value => !value || String(value).trim() === '';
+  const mark = (path, current = '') => issues.push({ path, expected: '章节号', current: current || '空' });
+
+  arr.forEach((item, index) => {
+    const itemName = item?.name || item?.stage_name || item?.item_name || `#${index + 1}`;
 
     if (type === 'character') {
       const tracks = item?.tracks || {};
-      for (const [trackName, trackArr] of Object.entries(tracks)) {
-        if (!Array.isArray(trackArr)) continue;
-        for (let ti = 0; ti < trackArr.length; ti++) {
-          const t = trackArr[ti];
-          if (!t.chapter || t.chapter === '') {
-            issues.push({ path: `${itemName} / 轨迹·${trackName}[${ti}]`, expected: '章节号', current: '空' });
+      for (const [trackName, nodes] of Object.entries(tracks)) {
+        if (!Array.isArray(nodes)) continue;
+        nodes.forEach((node, nodeIndex) => {
+          if (trackName !== '行为模式' && trackName !== '关系' && missing(node.chapter)) {
+            mark(`${itemName}/${trackName}[${nodeIndex + 1}]`, node.chapter);
           }
-          if (Array.isArray(t.behaviors)) {
-            for (let bi = 0; bi < t.behaviors.length; bi++) {
-              if (!t.behaviors[bi].chapter) {
-                issues.push({ path: `${itemName} / 关系·行为[${bi}]`, expected: '章节号', current: '空' });
-              }
-            }
+          if (Array.isArray(node.behaviors)) {
+            node.behaviors.forEach((b, bIndex) => {
+              if (missing(b.chapter)) mark(`${itemName}/关系/${node.target || '未指定'}[${bIndex + 1}]`, b.chapter);
+            });
           }
-        }
+        });
       }
-    } else if (type === 'eventline') {
-      if (item?.cause && !item.cause.chapter) {
-        issues.push({ path: `${itemName} / 起因`, expected: '章节号', current: '空' });
-      }
-      for (let pi = 0; pi < (item?.passages || []).length; pi++) {
-        if (!item.passages[pi].chapter) {
-          issues.push({ path: `${itemName} / 经过[${pi}]`, expected: '章节号', current: '空' });
-        }
-      }
-      if (item?.result && !item.result.chapter) {
-        issues.push({ path: `${itemName} / 结果`, expected: '章节号', current: '空' });
-      }
-    } else if (type === 'item_trajectory') {
-      for (let ei = 0; ei < (item?.events || []).length; ei++) {
-        if (!item.events[ei].chapter) {
-          issues.push({ path: `${itemName} / 流转[${ei}]`, expected: '章节号', current: '空' });
-        }
-      }
+      return;
     }
-  }
+
+    if (type === 'eventline') {
+      if (item?.cause && missing(item.cause.chapter)) mark(`${itemName}/起因`, item.cause.chapter);
+      (item?.passages || []).forEach((p, pIndex) => {
+        if (missing(p.chapter)) mark(`${itemName}/经过[${pIndex + 1}]`, p.chapter);
+      });
+      if (item?.result && missing(item.result.chapter)) mark(`${itemName}/结果`, item.result.chapter);
+      return;
+    }
+
+    if (type === 'timeline') {
+      (item?.time_markers || []).forEach((t, tIndex) => {
+        if (missing(t.chapter)) mark(`${itemName}/时间标记[${tIndex + 1}]`, t.chapter);
+      });
+      return;
+    }
+
+    if (type === 'setting') {
+      if (item?.first_chapter !== undefined && missing(item.first_chapter)) mark(`${itemName}/首次出现`, item.first_chapter);
+      return;
+    }
+
+    if (type === 'item_trajectory') {
+      (item?.events || []).forEach((event, eventIndex) => {
+        if (missing(event.chapter)) mark(`${itemName}/流转[${eventIndex + 1}]`, event.chapter);
+      });
+    }
+  });
+
   return issues;
 }
 
-// ====================================================================
-// 关系抽象标签检测
-// ====================================================================
-
 const ABSTRACT_LABEL_PATTERNS = [
-  /温顺乖巧|俏皮撒娇|真诚信赖|嫉妒驱动|被征服的女性|慈爱却略显笨拙/g,
-  /^(温柔|善良|坚强|聪明|开朗|内向|傲娇|腹黑|温暖|冷漠|可爱|漂亮|帅气)[、，,]/gm,
-  /^(成熟|成长|蜕变|升华|觉醒)$/gm
+  /温柔|善良|忠诚|腹黑|傲娇|冷漠|可爱|漂亮|强大|成熟|成长|蜕变/g,
+  /深爱|信任|依赖|敌意|好感|暧昧|羁绊/g,
+  /嘴角微微上扬|眼里闪过|带着.*?的口吻|不是.*?而是/g
 ];
 
 export function checkAbstractRelationLabels(characters) {
@@ -156,305 +142,224 @@ export function checkAbstractRelationLabels(characters) {
 
   for (const char of characters) {
     const tracks = char?.tracks || {};
-    for (const r of tracks.关系 || []) {
-      if (typeof r.summary === 'string') {
-        for (const pattern of ABSTRACT_LABEL_PATTERNS) {
-          pattern.lastIndex = 0;
-          let m;
-          while ((m = pattern.exec(r.summary)) !== null) {
-            issues.push({ char: char.name, target: r.target, label: m[0], field: '互动特征' });
-            if (m.index === pattern.lastIndex) pattern.lastIndex++;
-          }
-        }
+    for (const rel of tracks.关系 || []) {
+      scanAbstractText(rel.summary, issue => {
+        issues.push({ char: char.name, target: rel.target, field: '关系概括', label: issue });
+      });
+      for (const b of rel.behaviors || []) {
+        scanAbstractText(b.behavior, issue => {
+          issues.push({ char: char.name, target: rel.target, field: '关系行为', label: issue });
+        });
       }
     }
     for (const stage of tracks.行为模式 || []) {
-      if (typeof stage.decisions === 'string') {
-        for (const pattern of ABSTRACT_LABEL_PATTERNS) {
-          pattern.lastIndex = 0;
-          let m;
-          while ((m = pattern.exec(stage.decisions)) !== null) {
-            issues.push({ char: char.name, stage: stage.stage, label: m[0], field: '决策倾向' });
-            if (m.index === pattern.lastIndex) pattern.lastIndex++;
-          }
-        }
-      }
+      scanAbstractText(stage.decisions, issue => {
+        issues.push({ char: char.name, stage: stage.stage, field: '行为模式', label: issue });
+      });
     }
   }
+
   return issues;
 }
 
-// ====================================================================
-// AI 自检
-// ====================================================================
+function scanAbstractText(text, onHit) {
+  if (typeof text !== 'string') return;
+  for (const pattern of ABSTRACT_LABEL_PATTERNS) {
+    pattern.lastIndex = 0;
+    let match;
+    while ((match = pattern.exec(text)) !== null) {
+      onHit(match[0]);
+      if (match.index === pattern.lastIndex) pattern.lastIndex++;
+    }
+  }
+}
 
 export async function aiSelfCheckExtraction(apiStore, extractionArray, type) {
   if (!apiStore.isConfigured) return extractionArray;
   if (!Array.isArray(extractionArray) || extractionArray.length === 0) return extractionArray;
 
-  const sysMsg = '你是 SillyTavern 写卡审查专家。按写卡铁律检查并修正提取结果，必须输出完整 JSON 数组结构。' + JSON_QUOTE_RULE;
-  const userPrompt = SELF_CHECK_PROMPT + `\n\n## 当前提取结果（type: ${type}）\n\n` + JSON.stringify(extractionArray, null, 2);
+  const sysMsg = `你是 SillyTavern 写卡审查专家。修正抽取结果，必须输出完整 JSON 数组。\n${JSON_QUOTE_RULE}`;
+  const userPrompt = `${SELF_CHECK_PROMPT}\n\n## 当前类型\n${TYPE_LABELS[type] || type}\n\n## 当前抽取结果\n${JSON.stringify(extractionArray, null, 2)}`;
 
   try {
     const result = await apiStore.chat([
       { role: 'system', content: sysMsg },
       { role: 'user', content: userPrompt }
     ], {
-      temperature: 0.3,
+      temperature: 0.25,
       maxTokens: apiStore.getModelMaxTokens(apiStore.activeProvider?.model)
     });
     const parsed = parseAiJsonArray(result);
     const normalized = normalizeExtractionArray(parsed, type);
-    return normalized.length > 0 ? normalized : extractionArray;
-  } catch (e) {
+    return normalized.length ? normalized : extractionArray;
+  } catch {
     return extractionArray;
   }
 }
 
-// ====================================================================
-// R1+R2 双跑合并
-// ====================================================================
-
 export async function mergeR1R2(apiStore, r1Array, r2Array, type) {
-  if (!apiStore.isConfigured) {
-    return mergeArraysFallback(r1Array, r2Array, type);
-  }
-  if (!Array.isArray(r1Array) || !Array.isArray(r2Array)) {
-    return r1Array || r2Array || [];
-  }
+  if (!Array.isArray(r1Array) || !Array.isArray(r2Array)) return r1Array || r2Array || [];
+  if (!apiStore.isConfigured) return mergeArraysFallback(r1Array, r2Array, type);
 
-  const sysMsg = '你是合并引擎。比对两份独立提取结果，输出去重合并后的完整 JSON 数组。' + JSON_QUOTE_RULE;
-  const userPrompt = `## 任务：合并 R1 和 R2 的提取结果（type: ${type}）
+  const prompt = `## 任务：合并两轮独立抽取结果
 
-合并规则：
-- 同名/同义条目取并集，章节号取信息更完整的版本
-- 一方独有的条目保留
-- 关系/行为模式轨迹的台词/节点取并集去重
-- 输出完整 JSON 数组（同 R1/R2 字段结构）
+类型：${TYPE_LABELS[type] || type}
 
-===R1===
+规则：
+- 同名/同义条目合并，字段取并集，不丢独有事实。
+- 数组字段去重并保留章节信息。
+- 冲突时保留更具体、更有证据的版本。
+- 输出完整 JSON 数组，字段结构与输入一致。
+
+=== R1 ===
 ${JSON.stringify(r1Array, null, 2)}
 
-===R2===
+=== R2 ===
 ${JSON.stringify(r2Array, null, 2)}
 
-只输出合并后的 JSON 数组，不要其他文字。`;
+${JSON_QUOTE_RULE}`;
 
   try {
     const result = await apiStore.chat([
-      { role: 'system', content: sysMsg },
-      { role: 'user', content: userPrompt }
+      { role: 'system', content: '你是信息合并引擎，只输出 JSON 数组。' },
+      { role: 'user', content: prompt }
     ], {
-      temperature: 0.3,
+      temperature: 0.25,
       maxTokens: apiStore.getModelMaxTokens(apiStore.activeProvider?.model)
     });
-    const parsed = parseAiJsonArray(result);
-    const normalized = normalizeExtractionArray(parsed, type);
-    return normalized.length > 0 ? normalized : mergeArraysFallback(r1Array, r2Array, type);
-  } catch (e) {
+    const normalized = normalizeExtractionArray(parseAiJsonArray(result), type);
+    return normalized.length ? normalized : mergeArraysFallback(r1Array, r2Array, type);
+  } catch {
     return mergeArraysFallback(r1Array, r2Array, type);
   }
 }
 
-function mergeArraysFallback(r1, r2, type) {
-  const arr = [...(r1 || []), ...(r2 || [])];
-  const seen = new Set();
-  const result = [];
-  for (const item of arr) {
-    const key = item?.name || item?.stage_name || item?.item_name || JSON.stringify(item);
-    if (!seen.has(key)) {
-      seen.add(key);
-      result.push(item);
-    }
-  }
-  return result;
-}
-
-// ====================================================================
-// 跨片同名合并（C 方案：AI 合并 + 本地字段并集 fallback）
-// ====================================================================
-
-const TYPE_LABELS = {
-  character: '角色',
-  eventline: '事件线',
-  timeline: '时间线阶段',
-  setting: '设定',
-  item_trajectory: '物品'
-};
-
-function sleepMs(ms) {
-  return new Promise(r => setTimeout(r, ms));
-}
-
-/**
- * 把同一类提取结果里跨 chunk 同名的多份条目合并成一份
- * 默认路径就跑（不依赖 R2 双跑），解决跨 chunk 同名重复 bug
- *
- * 流程：按主键分组 → 单一组直接保留 → 重复组喂 AI 合并 → AI 失败 fallback 本地字段并集
- */
 export async function mergeSameNameByAI(apiStore, array, type) {
-  if (!Array.isArray(array) || array.length === 0) return array || [];
-
-  const getKey = (item) => item?.name || item?.stage_name || item?.item_name || JSON.stringify(item);
-  const groups = new Map();
-  const order = [];
-  for (const item of array) {
-    const key = getKey(item);
-    if (!groups.has(key)) {
-      groups.set(key, []);
-      order.push(key);
-    }
-    groups.get(key).push(item);
-  }
-
+  if (!Array.isArray(array) || array.length <= 1) return array || [];
+  const groups = groupByPrimaryKey(array);
   const merged = [];
-  for (const key of order) {
-    const items = groups.get(key);
+
+  for (const [name, items] of groups) {
     if (items.length === 1) {
       merged.push(items[0]);
       continue;
     }
-    let result = null;
+
+    let item = null;
     if (apiStore.isConfigured) {
-      try {
-        result = await mergeGroupByAI(apiStore, items, type, key);
-      } catch (e) {
-        result = null;
-      }
-      await sleepMs(13000);
+      item = await mergeGroupByAI(apiStore, name, items, type).catch(() => null);
+      await sleep(13000);
     }
-    if (!result) {
-      result = mergeItemsLocal(items);
-    }
-    merged.push(result);
+    merged.push(item || mergeItemsLocal(items));
   }
 
-  return merged;
+  return merged.filter(Boolean);
 }
 
-async function mergeGroupByAI(apiStore, items, type, name) {
-  const typeName = TYPE_LABELS[type] || type;
-  const sysMsg = '你是合并引擎。把同一主体在小说不同片段独立提取出的多份信息合并成一条完整的，信息取并集别丢，输出含 1 个对象的 JSON 数组。' + JSON_QUOTE_RULE;
-  const userPrompt = `## 任务：跨片合并同名条目（type: ${type}）
+function groupByPrimaryKey(array) {
+  const groups = new Map();
+  for (const item of array) {
+    const key = item?.name || item?.stage_name || item?.item_name || JSON.stringify(item);
+    if (!groups.has(key)) groups.set(key, []);
+    groups.get(key).push(item);
+  }
+  return groups;
+}
 
-这是同一个${typeName}「${name}」在小说不同片段独立提取的 ${items.length} 份信息。
+async function mergeGroupByAI(apiStore, name, items, type) {
+  const prompt = `## 任务：合并跨切片同名条目
 
-合并规则：
-- 信息**取并集**，不丢任何独有事实
-- 数组字段（tracks / passages / events 等）去重合并
-- 章节号取信息更完整的版本
-- 矛盾时保留多份并用 " / " 分隔
-- 字段结构跟原条目一致
+类型：${TYPE_LABELS[type] || type}
+条目名：${name}
 
-===分片提取结果===
+这些结果来自不同小说片段，请合并成 1 个信息最完整的对象。数组字段取并集并去重；字符串冲突时保留更具体的版本，必要时用“ / ”并列。
+
+=== 待合并结果 ===
 ${JSON.stringify(items, null, 2)}
 
-只输出 JSON 数组（含 1 个合并后的对象），不要其他文字。`;
+输出包含 1 个对象的 JSON 数组。
+${JSON_QUOTE_RULE}`;
 
   const result = await apiStore.chat([
-    { role: 'system', content: sysMsg },
-    { role: 'user', content: userPrompt }
+    { role: 'system', content: '你是信息合并引擎，只输出 JSON 数组。' },
+    { role: 'user', content: prompt }
   ], {
-    temperature: 0.3,
+    temperature: 0.2,
     maxTokens: apiStore.getModelMaxTokens(apiStore.activeProvider?.model)
   });
-  const parsed = parseAiJsonArray(result);
-  const normalized = normalizeExtractionArray(parsed, type);
-  return normalized.length > 0 ? normalized[0] : null;
+
+  const normalized = normalizeExtractionArray(parseAiJsonArray(result), type);
+  return normalized[0] || null;
 }
 
-// 本地字段并集合并（AI 失败时的 fallback，不丢信息，不能用旧 mergeArraysFallback 的保留首条策略）
+function mergeArraysFallback(r1, r2, type) {
+  return [...groupByPrimaryKey([...(r1 || []), ...(r2 || [])]).values()]
+    .map(items => normalizeExtractionArray([mergeItemsLocal(items)], type)[0])
+    .filter(Boolean);
+}
+
 function mergeItemsLocal(items) {
-  if (!items || items.length === 0) return null;
-  if (items.length === 1) return items[0];
-  let base = JSON.parse(JSON.stringify(items[0]));
-  for (let i = 1; i < items.length; i++) {
-    base = mergeValuesLocal(base, items[i]);
-  }
-  return base;
+  if (!items?.length) return null;
+  return items.reduce((acc, item) => mergeValuesLocal(acc, item), JSON.parse(JSON.stringify(items[0])));
 }
 
 function mergeValuesLocal(a, b) {
   if (a == null || a === '') return b;
   if (b == null || b === '') return a;
-
-  // 类型不一致就保留 a（基础值），不强行混合
-  if (Array.isArray(a) !== Array.isArray(b)) return a;
-  if (typeof a !== typeof b) return a;
-
-  // 数组：并集去重
-  if (Array.isArray(a)) {
-    const seen = new Set(a.map(x => JSON.stringify(x)));
+  if (Array.isArray(a) && Array.isArray(b)) {
+    const seen = new Set(a.map(stableStringify));
     const result = [...a];
-    for (const x of b) {
-      const s = JSON.stringify(x);
-      if (!seen.has(s)) {
-        seen.add(s);
-        result.push(x);
+    for (const item of b) {
+      const key = stableStringify(item);
+      if (!seen.has(key)) {
+        seen.add(key);
+        result.push(item);
       }
     }
     return result;
   }
-
-  // 对象：字段并集递归合并
-  if (typeof a === 'object') {
+  if (typeof a === 'object' && typeof b === 'object' && !Array.isArray(a) && !Array.isArray(b)) {
     const result = { ...a };
-    for (const [k, vb] of Object.entries(b)) {
-      if (vb == null || vb === '') continue;
-      const va = result[k];
-      if (va == null || va === '') {
-        result[k] = vb;
-      } else {
-        result[k] = mergeValuesLocal(va, vb);
-      }
-    }
+    for (const [key, value] of Object.entries(b)) result[key] = mergeValuesLocal(result[key], value);
     return result;
   }
-
-  // 字符串：不同则拼接
-  if (typeof a === 'string') {
-    if (a === b || a.includes(b) || b.includes(a)) return a;
-    return a + ' / ' + b;
+  if (typeof a === 'string' && typeof b === 'string') {
+    if (a === b || a.includes(b)) return a;
+    if (b.includes(a)) return b;
+    return `${a} / ${b}`;
   }
-
-  // 数字 / 布尔等标量：保留 a
   return a;
 }
 
-// ====================================================================
-// 整体质量评分
-// ====================================================================
+function stableStringify(value) {
+  if (!value || typeof value !== 'object') return JSON.stringify(value);
+  if (Array.isArray(value)) return `[${value.map(stableStringify).join(',')}]`;
+  return `{${Object.keys(value).sort().map(k => `${k}:${stableStringify(value[k])}`).join(',')}}`;
+}
+
+function sleep(ms) {
+  return new Promise(resolve => setTimeout(resolve, ms));
+}
 
 export function summarizeExtractionQuality(extraction) {
   let baguaCount = 0;
   let missingChapterCount = 0;
 
-  for (const type of ['character', 'eventline', 'timeline', 'setting', 'item_trajectory']) {
-    const arr = extraction[type === 'character' ? 'characters' :
-                            type === 'eventline' ? 'eventlines' :
-                            type === 'timeline' ? 'timeline' :
-                            type === 'setting' ? 'settings' :
-                            'item_trajectories'];
-    const baguaScan = scanBaguaInExtraction(arr, type);
-    baguaCount += baguaScan.total;
+  for (const [type, resultKey] of Object.entries(TYPE_RESULT_KEY)) {
+    const arr = extraction[resultKey] || [];
+    baguaCount += scanBaguaInExtraction(arr, type).total;
     missingChapterCount += checkChapterReferences(arr, type).length;
   }
 
   const abstractLabelCount = checkAbstractRelationLabels(extraction.characters).length;
   const totalIssues = baguaCount + missingChapterCount + abstractLabelCount;
-  const score = Math.max(0, 100 - baguaCount * 2 - missingChapterCount * 1 - abstractLabelCount * 3);
-
+  const score = Math.max(0, 100 - baguaCount * 2 - missingChapterCount - abstractLabelCount * 3);
   const suggestions = [];
-  if (baguaCount > 0) suggestions.push(`${baguaCount} 处八股化表达，建议 AI 自检修正`);
-  if (missingChapterCount > 0) suggestions.push(`${missingChapterCount} 个事实缺章节号`);
-  if (abstractLabelCount > 0) suggestions.push(`${abstractLabelCount} 处关系抽象标签`);
 
-  return {
-    score,
-    baguaCount,
-    missingChapterCount,
-    abstractLabelCount,
-    totalIssues,
-    suggestions
-  };
+  if (baguaCount > 0) suggestions.push(`${baguaCount} 处八股化表达，建议运行 AI 自检。`);
+  if (missingChapterCount > 0) suggestions.push(`${missingChapterCount} 个事实缺少章节号。`);
+  if (abstractLabelCount > 0) suggestions.push(`${abstractLabelCount} 处关系或行为仍偏抽象。`);
+  if (totalIssues === 0) suggestions.push('未发现明显质量问题。');
+
+  return { score, baguaCount, missingChapterCount, abstractLabelCount, totalIssues, suggestions };
 }

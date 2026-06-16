@@ -312,10 +312,17 @@ ipcMain.handle('png:embedCharaData', async (event, pngPath, cardJson, outputPath
     chunks.splice(iendIndex, 0, charaChunk);
 
     const outputBuffer = Buffer.from(encode(chunks));
+    const targetPath = outputPath || pngPath;
+    const tempPath = path.join(
+      path.dirname(targetPath),
+      `.${path.basename(targetPath)}.${process.pid}.${Date.now()}.tmp`
+    );
 
     try {
-      fs.writeFileSync(outputPath, outputBuffer);
+      fs.writeFileSync(tempPath, outputBuffer);
+      fs.renameSync(tempPath, targetPath);
     } catch (writeErr) {
+      try { if (fs.existsSync(tempPath)) fs.unlinkSync(tempPath); } catch (_) {}
       return { success: false, error: `写入文件失败：${writeErr.message}（可能权限不足或文件被占用）` };
     }
 

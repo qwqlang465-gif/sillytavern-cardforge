@@ -217,7 +217,7 @@
 </template>
 
 <script setup>
-import { ref } from 'vue';
+import { ref, watch } from 'vue';
 import { useCardStore } from '../stores/card.js';
 import { useAppStore } from '../stores/app.js';
 
@@ -240,6 +240,73 @@ const emit = defineEmits([
 const store = useCardStore();
 const appStore = useAppStore();
 const draggingEnabled = ref(false);
+
+const DEFAULT_EXTENSIONS = {
+  position: 0,
+  exclude_recursion: false,
+  display_index: 0,
+  probability: 100,
+  useProbability: true,
+  depth: 4,
+  selectiveLogic: 0,
+  group: '',
+  group_override: false,
+  group_weight: 100,
+  prevent_recursion: false,
+  delay_until_recursion: false,
+  scan_depth: null,
+  match_whole_words: null,
+  use_group_scoring: false,
+  case_sensitive: null,
+  automation_id: '',
+  role: 0,
+  vectorized: false,
+  sticky: null,
+  cooldown: null,
+  delay: null,
+  ignore_budget: false
+};
+
+const POSITION_BY_INDEX = [
+  'before_char',
+  'after_char',
+  'before_example',
+  'after_example',
+  'before_author',
+  'after_author',
+  'atDepth_system',
+  'atDepth_user',
+  'atDepth_ai'
+];
+
+watch(() => props.entry, ensureEntryShape, { immediate: true });
+
+function ensureEntryShape(entry) {
+  if (!entry || typeof entry !== 'object') return;
+
+  entry.keys = asArray(entry.keys ?? entry.key);
+  entry.secondary_keys = asArray(entry.secondary_keys ?? entry.keysecondary);
+  entry.comment = entry.comment || '';
+  entry.content = entry.content || '';
+  entry.enabled = entry.enabled ?? !entry.disable;
+  entry.constant = !!entry.constant;
+  entry.selective = !!entry.selective;
+  entry.use_regex = !!entry.use_regex;
+  entry.insertion_order = Number.isFinite(Number(entry.insertion_order)) ? Number(entry.insertion_order) : 100;
+
+  if (typeof entry.position === 'number') entry.position = POSITION_BY_INDEX[entry.position] || 'before_char';
+  if (!entry.position) entry.position = 'before_char';
+
+  const extensions = entry.extensions && typeof entry.extensions === 'object' ? entry.extensions : {};
+  entry.extensions = { ...DEFAULT_EXTENSIONS, ...extensions };
+}
+
+function asArray(value) {
+  if (Array.isArray(value)) return value.map(v => String(v || '').trim()).filter(Boolean);
+  if (typeof value === 'string') return value.split(/[,，]/).map(v => v.trim()).filter(Boolean);
+  if (value === null || value === undefined) return [];
+  return [String(value).trim()].filter(Boolean);
+}
 
 function markDirty() {
   if (props.mode === 'persisted') {
